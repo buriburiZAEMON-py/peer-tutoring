@@ -1,21 +1,23 @@
 package edu.sst.peertutoringexchange.service;
 
 import edu.sst.peertutoringexchange.dto.TutoringOfferCreateRequest;
+import edu.sst.peertutoringexchange.dto.TutoringOfferPageResponse;
 import edu.sst.peertutoringexchange.dto.TutoringOfferPatchRequest;
 import edu.sst.peertutoringexchange.dto.TutoringOfferReplaceRequest;
 import edu.sst.peertutoringexchange.dto.TutoringOfferResponse;
 import edu.sst.peertutoringexchange.entity.TutorProfile;
 import edu.sst.peertutoringexchange.entity.TutoringOffer;
+import edu.sst.peertutoringexchange.exception.TutorProfileNotFoundException;
+import edu.sst.peertutoringexchange.exception.TutoringOfferNotFoundException;
 import edu.sst.peertutoringexchange.repository.TutorProfileRepository;
 import edu.sst.peertutoringexchange.repository.TutoringOfferRepository;
-import org.springframework.data.domain.Sort;
-import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.web.server.ResponseStatusException;
 
-import java.util.Comparator;
 import java.util.List;
+
+import static edu.sst.peertutoringexchange.service.TutorProfileService.normalizeTags;
+import static edu.sst.peertutoringexchange.service.TutorProfileService.required;
 
 @Service
 @Transactional(readOnly = true)
@@ -36,15 +38,14 @@ public class TutoringOfferService {
         TutoringOffer offer = new TutoringOffer(
                 request.title().trim(),
                 request.description().trim(),
-                TutorProfileService.normalizeTags(request.tags()),
+                normalizeTags(request.tags()),
                 owner);
         return toResponse(offerRepository.save(offer));
     }
 
-    public List<TutoringOfferResponse> findAll() {
-        return offerRepository.findAll(Sort.by("id")).stream()
-                .map(TutoringOfferService::toResponse)
-                .toList();
+    public TutoringOfferPageResponse findAll(int page, int size) {
+        return TutoringOfferPageResponse.from(
+                Paging.fetch(page, size, offerRepository::findAll).map(TutoringOfferService::toResponse));
     }
 
     public TutoringOfferResponse findById(Long id) {
@@ -57,59 +58,59 @@ public class TutoringOfferService {
         TutorProfile owner = getOwner(request.ownerId());
         offer.setTitle(request.title().trim());
         offer.setDescription(request.description().trim());
-        offer.setTags(TutorProfileService.normalizeTags(request.tags()));
+        offer.setTags(normalizeTags(request.tags()));
         offer.setOwner(owner);
         return toResponse(offerRepository.save(offer));
     }
 
+    /** Applies only the supplied fields; omitted fields keep their stored values. */
     @Transactional
     public TutoringOfferResponse patch(Long id, TutoringOfferPatchRequest request) {
         TutoringOffer offer = getOffer(id);
-        if (request.title() != null) {
-            offer.setTitle(request.title().trim());
+        TutorProfile newOwner = request.getOwnerId() == null
+                ? null
+                : getOwner(required("ownerId", request.getOwnerId()));
+        if (request.getTitle() != null) {
+            offer.setTitle(required("title", request.getTitle()).trim());
         }
-        if (request.description() != null) {
-            offer.setDescription(request.description().trim());
+        if (request.getDescription() != null) {
+            offer.setDescription(required("description", request.getDescription()).trim());
         }
-        if (request.tags() != null) {
-            offer.setTags(TutorProfileService.normalizeTags(request.tags()));
+        if (request.getTags() != null) {
+            offer.setTags(normalizeTags(required("tags", request.getTags())));
         }
-        if (request.ownerId() != null) {
-            offer.setOwner(getOwner(request.ownerId()));
+        if (newOwner != null) {
+            offer.setOwner(newOwner);
         }
         return toResponse(offerRepository.save(offer));
     }
 
-    public List<TutoringOfferResponse> searchByTag(String tag) {
-        return offerRepository.findDistinctByTag(tag.trim()).stream()
-                .map(TutoringOfferService::toResponse)
-                .toList();
+    public TutoringOfferPageResponse searchByTag(String tag, int page, int size) {
+        String trimmedTag = Paging.requireTag(tag);
+        return TutoringOfferPageResponse.from(
+                Paging.fetch(page, size, pageable -> offerRepository.findDistinctByTag(trimmedTag, pageable))
+                        .map(TutoringOfferService::toResponse));
     }
 
-    /** Listings of one tutor; the owner must exist (404 otherwise), an owner without listings gives []. */
-    public List<TutoringOfferResponse> findByOwnerId(Long ownerId) {
+    /** Listings of one tutor. The owner must exist (404 otherwise); an owner without listings gives an empty page. */
+    public TutoringOfferPageResponse findByOwnerId(Long ownerId, int page, int size) {
+        Paging.requirePositiveId("ownerId", ownerId);
         if (!profileRepository.existsById(ownerId)) {
-            throw ownerNotFound(ownerId);
+            throw new TutorProfileNotFoundException(ownerId);
         }
-        return offerRepository.findByOwner_Id(ownerId).stream()
-                .sorted(Comparator.comparing(TutoringOffer::getId))
-                .map(TutoringOfferService::toResponse)
-                .toList();
+        return TutoringOfferPageResponse.from(
+                Paging.fetch(page, size, pageable -> offerRepository.findByOwner_Id(ownerId, pageable))
+                        .map(TutoringOfferService::toResponse));
     }
 
     private TutoringOffer getOffer(Long id) {
-        return offerRepository.findById(id)
-                .orElseThrow(() -> new ResponseStatusException(
-                        HttpStatus.NOT_FOUND, "Tutoring offer " + id + " not found"));
+        Paging.requirePositiveId("id", id);
+        return offerRepository.findById(id).orElseThrow(() -> new TutoringOfferNotFoundException(id));
     }
 
     private TutorProfile getOwner(Long ownerId) {
-        return profileRepository.findById(ownerId).orElseThrow(() -> ownerNotFound(ownerId));
-    }
-
-    private static ResponseStatusException ownerNotFound(Long ownerId) {
-        return new ResponseStatusException(
-                HttpStatus.NOT_FOUND, "Tutor profile " + ownerId + " not found");
+        Paging.requirePositiveId("ownerId", ownerId);
+        return profileRepository.findById(ownerId).orElseThrow(() -> new TutorProfileNotFoundException(ownerId));
     }
 
     private static TutoringOfferResponse toResponse(TutoringOffer offer) {
